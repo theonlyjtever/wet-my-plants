@@ -1,4 +1,4 @@
-// Wet My Plants UI. Data lives in this browser's localStorage under KEY.
+// Wet My Plants UI. Plant data lives in this browser's IndexedDB under KEY (older versions used localStorage; see load()).
 // The app was first called Verdant; the storage keys keep that name so existing data still loads.
 (function () {
   const L = window.Logic;
@@ -301,27 +301,65 @@
   }
 
   // ---------- storage ----------
+  // Plant data lives in IndexedDB (room for hundreds of MB; localStorage stops at ~5 MB).
+  // Small things (API key, weather cache, backup dates) stay in localStorage.
   const fresh = () => ({ settings: { name: '', hemisphere: '' }, plants: [], log: [] });
-  let canStore = true;
-  function load() {
-    let raw = null;
-    try { raw = localStorage.getItem(KEY); } catch (e) { canStore = false; return fresh(); }
+  let canStore = true, useIdb = true, usedBytes = 0;
+  let dbp = null;
+  const openDb = () => dbp || (dbp = new Promise((ok, fail) => {
+    const req = indexedDB.open('wet-my-plants', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('data');
+    req.onsuccess = () => ok(req.result);
+    req.onerror = () => fail(req.error);
+  }));
+  async function idb(mode, value) {
+    const db = await openDb();
+    return new Promise((ok, fail) => {
+      const tx = db.transaction('data', mode === 'get' ? 'readonly' : 'readwrite');
+      const req = mode === 'get' ? tx.objectStore('data').get(KEY) : tx.objectStore('data').put(value, KEY);
+      tx.oncomplete = () => ok(req.result);
+      tx.onerror = tx.onabort = () => fail(tx.error || req.error);
+    });
+  }
+  async function load() {
+    let raw = null, fromLs = false;
+    try { raw = await idb('get'); } catch (e) { useIdb = false; } // e.g. some private windows: fall back to localStorage
+    if (raw == null) {
+      try { raw = localStorage.getItem(KEY); fromLs = raw != null; } catch (e) { if (!useIdb) { canStore = false; return fresh(); } }
+    }
     if (!raw) return fresh();
-    try { const st = JSON.parse(raw); if (L.validState(st)) return st; } catch (e) { /* handled below */ }
+    usedBytes = raw.length * 2;
+    let st = null;
+    try { st = JSON.parse(raw); } catch (e) { /* handled below */ }
+    if (L.validState(st)) {
+      // One-time move from localStorage; the old copy is removed only after IndexedDB has it, to free the space.
+      if (fromLs && useIdb) {
+        try { await idb('put', raw); localStorage.removeItem(KEY); } catch (e) { /* keep the localStorage copy and try again next time */ }
+      }
+      return st;
+    }
     // Keep unreadable data aside instead of overwriting it.
     try { localStorage.setItem(KEY + '.unreadable.' + Date.now(), raw); } catch (e) { /* nothing more we can do */ }
     alert('Your saved plant data could not be read. It was kept aside and Wet My Plants started fresh.');
     return fresh();
   }
-  function save() {
+  const sync = 'BroadcastChannel' in window ? new BroadcastChannel('wet-my-plants') : null;
+  // Resolves to false if nothing was saved, so callers can undo the change.
+  async function save() {
     if (!canStore) return false;
-    try { localStorage.setItem(KEY, JSON.stringify(state)); return true; } catch (e) {
-      alert('Could not save: this browser’s storage is full. Delete some photos, then try again.');
+    const raw = JSON.stringify(state);
+    try {
+      if (useIdb) await idb('put', raw); else localStorage.setItem(KEY, raw);
+      usedBytes = raw.length * 2;
+      if (sync) sync.postMessage('saved');
+      return true;
+    } catch (e) {
+      alert('Could not save: this device’s storage is full. Delete some photos or free up space, then try again.');
       return false;
     }
   }
 
-  let state = load();
+  let state = fresh();
   let view = { tab: 'today' };
   let lastView = '';
   const T = () => L.today();
@@ -484,13 +522,12 @@
       if (!confirm(`Replace your current data with this backup (${st.plants.length} plants, ${st.log.length} care entries)?`)) return;
       const before = state;
       state = st;
-      if (!save()) state = before;
+      if (!(await save())) state = before;
       view = { tab: 'today' };
       render();
     });
   }
 
-  // shortcut: photos are stored as small JPEGs in localStorage (~5 MB total, roughly 150 photos); move to IndexedDB if people keep more.
   function toJpeg(img, max, quality) {
     const scale = Math.min(1, max / Math.max(img.width, img.height));
     const c = document.createElement('canvas');
@@ -508,10 +545,10 @@
   }
 
   function pickPhoto(p) {
-    pickImage((img) => {
+    pickImage(async (img) => {
       p.photos = p.photos || [];
       p.photos.push({ date: T(), data: toJpeg(img, 640, 0.74) });
-      if (!save()) p.photos.pop();
+      if (!(await save())) p.photos.pop();
       render();
     });
   }
@@ -971,8 +1008,7 @@
   }
 
   function moreView() {
-    let used = 0;
-    try { used = (localStorage.getItem(KEY) || '').length; } catch (e) { /* storage unavailable */ }
+    const used = usedBytes / 2;
     const loc = state.settings.location;
     return `<header class="pagehead"><div><p class="eyebrow dark">Make it yours</p><h1 class="display sm">Settings</h1></div></header>
     ${canStore ? '' : '<p class="card warn">This browser is blocking storage, so nothing will be saved. Use a normal (not private) window.</p>'}
@@ -1067,7 +1103,12 @@
   });
 
   // Another tab changed the data: reload so this tab doesn't overwrite it.
-  window.addEventListener('storage', (e) => { if (e.key === KEY) { state = load(); render(); } });
+  if (sync) sync.onmessage = async () => { state = await load(); render(); };
 
-  render();
+  load().then((st) => {
+    state = st;
+    render();
+    // Ask the browser not to clear this data when the device runs low on space (granted silently or not at all).
+    if (canStore && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  });
 })();
