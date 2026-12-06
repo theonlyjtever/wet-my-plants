@@ -3,6 +3,7 @@
 (function () {
   const L = window.Logic;
   const KEY = 'verdant.v1';
+  const VERSION = '1.2.0'; // shown in Settings, so you can tell which version a phone is running; bump with each release
   const app = document.getElementById('app');
   const tabs = document.getElementById('tabs');
   const dialog = document.getElementById('plantDialog');
@@ -1148,7 +1149,8 @@
         <p class="muted small">${getMark(BACKUP_AT) ? `Last backup on this device: ${esc(getMark(BACKUP_AT))}.` : 'No backup from this device yet.'} Keep the file off this phone (iCloud Drive, Google Drive or email) so a lost phone doesn’t lose your plants. On Android the backup is saved as a .txt file; it restores the same way.</p>
         <button class="btn ghost" data-act="restore">Restore from backup…</button>
         <button class="btn outline" data-act="csv">${icon('download', 16)} Export care log (CSV, for spreadsheets)</button>
-      </div></section>`;
+      </div></section>
+    <p class="muted small version">Wet My Plants ${VERSION}</p>`;
   }
 
   function render() {
@@ -1217,6 +1219,9 @@
 
   // Another tab changed the data: reload so this tab doesn't overwrite it.
   if (sync) sync.onmessage = async () => { state = await load(); render(); };
+
+  // Not on file:// (service workers need http/https).
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 
   load().then((st) => {
     state = st;
