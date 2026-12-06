@@ -3,7 +3,7 @@
 (function () {
   const L = window.Logic;
   const KEY = 'verdant.v1';
-  const VERSION = '1.2.0'; // shown in Settings, so you can tell which version a phone is running; bump with each release
+  const VERSION = '1.3.0'; // shown in Settings, so you can tell which version a phone is running; bump with each release
   const app = document.getElementById('app');
   const tabs = document.getElementById('tabs');
   const dialog = document.getElementById('plantDialog');
@@ -453,6 +453,7 @@
         break;
       case 'fromphoto': return addFromPhoto();
       case 'healthcheck': return p && healthCheck(p);
+      case 'checkall': return checkAll();
       case 'forgetkey':
         try { localStorage.removeItem(API_KEY); } catch (e) { /* storage unavailable */ }
         break;
@@ -644,29 +645,8 @@
       const p = plantById(plant.id); // look it up again: another tab may have reloaded the data
       if (problem || !p) { dialog.close(); return alert(problem || 'This plant was deleted while it was being checked.'); }
 
-      const before = JSON.parse(JSON.stringify(p));
-      const knownLog = new Set(state.log.map((e) => e.id));
-      const changes = [];
-      p.photos = p.photos || [];
-      p.photos.push(photo);
-      for (const type of L.CARE) {
-        if (res.every[type] !== p.every[type]) changes.push(`${ACT[type].verb} every ${p.every[type] || '–'} → ${res.every[type] || 'never'}${res.every[type] ? ' days' : ''}`);
-      }
-      p.every = res.every;
-      let admitted = null;
-      if (res.condition === 'needs_care' && !p.sick) {
-        const g = guideById(res.problem);
-        p.sick = { issue: res.problem, since: T(), steps: g ? g.steps.map(() => false) : [], pause: g ? [...g.pause] : ['feed'], note: res.advice };
-        addLog(p.id, 'sick', T(), g ? g.title : 'Unwell');
-        admitted = g ? g.title : 'Unwell';
-      }
-      addLog(p.id, 'health', T(), `${CONDITION[res.condition]}: ${res.summary}`);
-      const undo = () => {
-        const i = state.plants.findIndex((x) => x.id === before.id);
-        if (i >= 0) state.plants[i] = before;
-        state.log = state.log.filter((e) => knownLog.has(e.id));
-      };
-      if (!(await save())) { undo(); dialog.close(); return render(); }
+      const r = applyCheck(p, res, photo);
+      if (!(await save())) { r.undo(); dialog.close(); return render(); }
       render();
 
       dialog.onclose = null;
@@ -675,22 +655,129 @@
         <h2 class="serif">${esc(CONDITION[res.condition])}</h2>
         ${res.summary ? `<p>${esc(res.summary)}</p>` : ''}
         ${res.advice ? `<p class="aihint">${icon('leaf', 16)} ${esc(res.advice)}</p>` : ''}
-        <ul class="changes">
-          ${admitted ? `<li>${icon('cross', 15)} Moved to sick bay: ${esc(admitted)}</li>` : ''}
-          ${changes.map((c) => `<li>${icon('clock', 15)} ${esc(c)}</li>`).join('')}
-          ${changes.length && res.why ? `<li class="muted">${esc(res.why)}</li>` : ''}
-          ${!changes.length && !admitted ? `<li>${icon('check', 15)} Care schedule unchanged</li>` : ''}
-          <li>${icon('camera', 15)} Photo added to Growth</li>
-          ${p.sick && !admitted && res.condition === 'healthy' ? `<li>${icon('check', 15)} It looks better. If it has recovered, tap Recovered in sick bay.</li>` : ''}
-        </ul>
+        <ul class="changes">${changeList(r, true)}</ul>
         <div class="formbtns"><button type="button" class="btn ghost" data-undo>Undo changes</button>
-          <button type="button" class="btn primary" data-done>${admitted ? `${icon('cross', 16)} Open recovery plan` : 'Done'}</button></div></div>`;
-      dialog.querySelector('[data-undo]').onclick = async () => { undo(); await save(); dialog.close(); render(); };
+          <button type="button" class="btn primary" data-done>${r.admitted ? `${icon('cross', 16)} Open recovery plan` : 'Done'}</button></div></div>`;
+      dialog.querySelector('[data-undo]').onclick = async () => { r.undo(); await save(); dialog.close(); render(); };
       dialog.querySelector('[data-done]').onclick = () => {
         dialog.close();
-        if (admitted) { view = { tab: 'sick', plantId: p.id }; window.scrollTo(0, 0); render(); }
+        if (r.admitted) { view = { tab: 'sick', plantId: p.id }; window.scrollTo(0, 0); render(); }
       };
     });
+  }
+
+  // Apply one check result to a plant (photo is null when the check used the plant's existing photo).
+  // Returns what changed and an undo that puts the plant and its log back exactly as they were.
+  function applyCheck(p, res, photo) {
+    const before = JSON.parse(JSON.stringify(p));
+    const knownLog = new Set(state.log.map((e) => e.id));
+    const changes = [];
+    if (photo) { p.photos = p.photos || []; p.photos.push(photo); }
+    for (const type of L.CARE) {
+      if (res.every[type] !== p.every[type]) changes.push(`${ACT[type].verb} every ${p.every[type] || '–'} → ${res.every[type] || 'never'}${res.every[type] ? ' days' : ''}`);
+    }
+    p.every = res.every;
+    let admitted = null;
+    if (res.condition === 'needs_care' && !p.sick) {
+      const g = guideById(res.problem);
+      p.sick = { issue: res.problem, since: T(), steps: g ? g.steps.map(() => false) : [], pause: g ? [...g.pause] : ['feed'], note: res.advice };
+      addLog(p.id, 'sick', T(), g ? g.title : 'Unwell');
+      admitted = g ? g.title : 'Unwell';
+    }
+    addLog(p.id, 'health', T(), `${CONDITION[res.condition]}: ${res.summary}`);
+    state.log[state.log.length - 1].cond = res.condition; // read by the health score
+    const undo = () => {
+      const i = state.plants.findIndex((x) => x.id === before.id);
+      if (i >= 0) state.plants[i] = before;
+      state.log = state.log.filter((e) => knownLog.has(e.id) || e.plantId !== before.id);
+    };
+    return { p, res, changes, admitted, photo, undo, recovering: !!p.sick && !admitted && res.condition === 'healthy' };
+  }
+  function changeList(r, full) {
+    return [
+      r.admitted ? `<li>${icon('cross', 15)} Moved to sick bay: ${esc(r.admitted)}</li>` : '',
+      ...r.changes.map((c) => `<li>${icon('clock', 15)} ${esc(c)}</li>`),
+      full && r.changes.length && r.res.why ? `<li class="muted">${esc(r.res.why)}</li>` : '',
+      full && !r.changes.length && !r.admitted ? `<li>${icon('check', 15)} Care schedule unchanged</li>` : '',
+      full && r.photo ? `<li>${icon('camera', 15)} Photo added to Growth</li>` : '',
+      r.recovering ? `<li>${icon('check', 15)} It looks better. If it has recovered, tap Recovered in sick bay.</li>` : '',
+    ].join('');
+  }
+
+  // Check every plant from its latest photo. Owners add new photos as plants change; plants whose
+  // photo hasn't changed since their last check can be skipped to save calls.
+  function checkAll() {
+    if (!getKey()) {
+      alert('Health checks use Claude. Add your Anthropic API key in Settings first.');
+      view = { tab: 'more' };
+      return render();
+    }
+    const withPhoto = state.plants.filter((p) => latest(p));
+    const noPhoto = state.plants.length - withPhoto.length;
+    if (!withPhoto.length) return alert('None of your plants has a photo yet. Add one from a plant’s page (Growth → Add photo), then check again.');
+    const lastCheckDate = (p) => state.log.filter((e) => e.plantId === p.id && e.type === 'health').reduce((d, e) => (e.date > d ? e.date : d), '');
+    const changed = withPhoto.filter((p) => latest(p).date > lastCheckDate(p));
+    dialog.onclose = null;
+    dialog.innerHTML = `<div class="form">
+      <h2 class="serif">Check all plants</h2>
+      <p>Claude looks at each plant’s latest photo, updates its care schedule and health score, and moves it to sick bay if it needs care.</p>
+      <ul class="changes">
+        <li>${icon('camera', 15)} ${withPhoto.length} plant${s(withPhoto.length)} with a photo</li>
+        <li>${icon('pulse', 15)} ${changed.length} with a new photo since their last check</li>
+        ${noPhoto ? `<li class="muted">${noPhoto} without a photo will be skipped</li>` : ''}
+      </ul>
+      <p class="muted small">Each check is one Claude call on your API key (a few cents).</p>
+      <div class="formbtns stack">
+        ${changed.length && changed.length < withPhoto.length ? `<button type="button" class="btn primary" data-run="changed">Check ${changed.length} with new photos</button>` : ''}
+        <button type="button" class="btn ${changed.length && changed.length < withPhoto.length ? 'outline' : 'primary'}" data-run="all">Check all ${withPhoto.length}</button>
+        <button type="button" class="btn ghost" data-run="">Cancel</button></div></div>`;
+    dialog.querySelectorAll('[data-run]').forEach((b) => (b.onclick = () => (b.dataset.run ? runChecks(b.dataset.run === 'all' ? withPhoto : changed) : dialog.close())));
+    dialog.showModal();
+  }
+
+  async function runChecks(list) {
+    let stop = false;
+    const results = [], failed = [];
+    dialog.onclose = () => { stop = true; };
+    const ids = GUIDES.map((g) => g.id);
+    for (let i = 0; i < list.length && !stop; i++) {
+      const name = list[i].name;
+      dialog.innerHTML = `<div class="form busy"><div class="scan"><img class="preview" src="${latest(list[i]).data}" alt=""><span class="beam"></span></div>
+        <h2>Checking ${i + 1} of ${list.length}: ${esc(name)}</h2><p class="muted">Keep this screen open. Plants already checked are saved.</p>
+        <div class="formbtns"><button type="button" class="btn ghost">Stop</button></div></div>`;
+      dialog.querySelector('button').onclick = () => dialog.close();
+      try {
+        const p0 = plantById(list[i].id);
+        if (!p0 || !latest(p0)) continue;
+        const res = L.fromHealthCheck(await checkHealth(p0, latest(p0).data.split(',')[1]), ids);
+        const p = plantById(list[i].id); // look it up again: another tab may have reloaded the data
+        if (!res) { failed.push(`${name}: the photo doesn’t clearly show a plant`); continue; }
+        if (!p) continue;
+        const r = applyCheck(p, res, null);
+        if (!(await save())) { r.undo(); failed.push(`${name}: could not be saved`); break; }
+        results.push(r);
+      } catch (e) {
+        failed.push(`${name}: ${explain(e)}`);
+        const A = SDK && SDK.default;
+        if (A && (e instanceof A.AuthenticationError || e instanceof A.RateLimitError)) break; // the rest would fail the same way
+      }
+    }
+    render();
+    dialog.onclose = null;
+    const counts = Object.keys(CONDITION).map((c) => [c, results.filter((r) => r.res.condition === c).length]).filter(([, n]) => n);
+    dialog.innerHTML = `<div class="form healthres">
+      <h2 class="serif">${stop ? 'Stopped' : 'Health check done'}</h2>
+      <p>${results.length} of ${list.length} checked${counts.length ? ': ' + counts.map(([c, n]) => `${n} ${CONDITION[c].toLowerCase()}`).join(', ') : ''}.</p>
+      <div class="checklist">${results.map((r) => `<div class="checkrow c-${r.res.condition}">
+        <button type="button" class="link" data-open="${r.p.id}">${esc(r.p.name)}</button><span class="cond">${esc(CONDITION[r.res.condition])}</span>
+        ${r.res.summary ? `<small>${esc(r.res.summary)}</small>` : ''}<ul class="changes">${changeList(r, false)}</ul></div>`).join('')}</div>
+      ${failed.length ? `<ul class="changes">${failed.map((f) => `<li class="late">${icon('x', 15)} ${esc(f)}</li>`).join('')}</ul>` : ''}
+      <div class="formbtns">${results.length ? '<button type="button" class="btn ghost" data-undo>Undo all</button>' : ''}<button type="button" class="btn primary" data-done>Done</button></div></div>`;
+    if (!dialog.open) dialog.showModal();
+    const undoBtn = dialog.querySelector('[data-undo]');
+    if (undoBtn) undoBtn.onclick = async () => { results.slice().reverse().forEach((r) => r.undo()); await save(); dialog.close(); render(); };
+    dialog.querySelector('[data-done]').onclick = () => dialog.close();
+    dialog.querySelectorAll('[data-open]').forEach((b) => (b.onclick = () => { dialog.close(); view = { tab: 'plants', plantId: b.dataset.open }; window.scrollTo(0, 0); render(); }));
   }
 
   // ---------- plant form ----------
@@ -949,6 +1036,7 @@
     let html = `<header class="pagehead"><div><p class="eyebrow dark">Your collection</p><h1 class="display sm">Plants</h1></div>
       <div class="pair"><button class="btn outline sm" data-act="fromphoto">${icon('camera', 16)} Photo</button><button class="btn primary sm" data-act="add">${icon('plus', 16)} Add</button></div></header>`;
     if (!state.plants.length) return html + `<section class="empty"><p>No plants yet. Add one by hand or from a photo.</p></section>`;
+    html += `<button class="alert hint" data-act="checkall">${icon('pulse', 22)}<div><b>Health check all plants</b><span>Claude checks each plant’s latest photo and updates its care and health score.</span></div>${icon('arrow', 18)}</button>`;
     const rooms = {};
     state.plants.forEach((p) => (rooms[p.room || 'Unsorted'] = rooms[p.room || 'Unsorted'] || []).push(p));
     const card = (p) => {

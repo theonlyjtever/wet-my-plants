@@ -58,6 +58,16 @@ test('health drops with overdue care and recent pests', () => {
   assert.strictEqual(L.health(plant, pest, 'S', '2026-11-17'), 90);
 });
 
+test('the latest photo health check lowers the score until a better check', () => {
+  const cared = [{ plantId: 'p1', type: 'water', date: '2026-11-17' }, { plantId: 'p1', type: 'feed', date: '2026-11-17' }];
+  const check = (date, cond) => ({ plantId: 'p1', type: 'health', date, cond, note: '' });
+  assert.strictEqual(L.health(plant, [...cared, check('2026-11-10', 'needs_care')], 'S', '2026-11-17'), 60);
+  assert.strictEqual(L.health(plant, [...cared, check('2026-11-10', 'needs_care'), check('2026-11-15', 'minor')], 'S', '2026-11-17'), 80);
+  assert.strictEqual(L.health(plant, [...cared, check('2026-11-15', 'healthy'), check('2026-11-10', 'needs_care')], 'S', '2026-11-17'), 100); // newest date wins
+  assert.strictEqual(L.lastCondition(plant, [{ plantId: 'p1', type: 'health', date: '2026-11-10', note: 'Needs care: wet soil' }]), 'needs_care'); // older entries without cond
+  assert.strictEqual(L.lastCondition(plant, cared), null);
+});
+
 test('streak counts consecutive days, ignoring rain', () => {
   const log = ['2026-11-14', '2026-11-15', '2026-11-16'].map((date) => ({ plantId: 'p1', type: 'water', date }));
   assert.strictEqual(L.streak(log, '2026-11-17'), 3); // nothing yet today: still counts to yesterday

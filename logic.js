@@ -60,9 +60,22 @@
     return out;
   }
 
-  // Simple, explainable score: falls with overdue care and a recent pest treatment.
+  // How the latest photo health check judged the plant: 'healthy', 'minor', 'needs_care', or null if never checked.
+  function lastCondition(plant, log) {
+    const checks = log.filter((e) => e.plantId === plant.id && e.type === 'health');
+    const e = checks.reduce((a, b) => (b.date >= a.date ? b : a), checks[0]);
+    if (!e) return null;
+    if (['healthy', 'minor', 'needs_care'].includes(e.cond)) return e.cond;
+    const note = e.note || ''; // checks saved before `cond` existed
+    return note.startsWith('Needs care') ? 'needs_care' : note.startsWith('A few things') ? 'minor' : 'healthy';
+  }
+  const CONDITION_PENALTY = { healthy: 0, minor: 20, needs_care: 40 };
+
+  // Simple, explainable score: falls with overdue care, a recent pest treatment, sick bay, and the latest photo check.
   function health(plant, log, hemi, todayStr) {
     let s = 100;
+    const cond = lastCondition(plant, log);
+    if (cond) s -= CONDITION_PENALTY[cond];
     const late = (type) => {
       const due = dueDate(plant, log, type, hemi, todayStr);
       return due ? Math.max(0, diffDays(due, todayStr)) : 0;
@@ -244,7 +257,7 @@
   const validLocation =(l) => l == null || (typeof l === 'object' && typeof l.name === 'string' &&
     typeof l.lat === 'number' && l.lat >= -90 && l.lat <= 90 && typeof l.lon === 'number' && l.lon >= -180 && l.lon <= 180);
 
-  const api = { ymd, today, addDays, diffDays, season, interval, lastDone, dueDate, tasks, health, streak, toCSV, validState, fromIdentification, fromHealthCheck,
+  const api = { ymd, today, addDays, diffDays, season, interval, lastDone, dueDate, tasks, health, lastCondition, streak, toCSV, validState, fromIdentification, fromHealthCheck,
     rainLast24, weatherSummary, weatherLabel, dayTip, echoable, prose, CARE, RAIN_MM };
   if (typeof module !== 'undefined') module.exports = api; else window.Logic = api;
 })();
