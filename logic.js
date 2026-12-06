@@ -134,6 +134,21 @@
     };
   }
 
+  // Claude's photo health check -> what the app changes. Unknown problems become 'other' (sick bay shows "Unwell").
+  function fromHealthCheck(r, guideIds) {
+    if (!r || typeof r !== 'object' || r.is_plant !== true) return null;
+    const str = (s, max) => (typeof s === 'string' ? s.trim().slice(0, max) : '');
+    const days = (n, min, max) => Math.max(min, Math.min(max, Math.round(+n) || 0));
+    const condition = ['healthy', 'minor', 'needs_care'].includes(r.condition) ? r.condition : 'minor';
+    const problem = guideIds.includes(r.problem) ? r.problem : r.problem === 'none' ? null : 'other';
+    return {
+      condition,
+      problem: condition === 'healthy' ? null : problem || (condition === 'needs_care' ? 'other' : null),
+      every: { water: days(r.water_every_days, 1, 60), feed: days(r.fertilise_every_days, 0, 365), rotate: days(r.rotate_every_days, 0, 60) },
+      summary: str(r.summary, 300), advice: str(r.advice, 500), why: str(r.change_reason, 300),
+    };
+  }
+
   // ---------- weather (Open-Meteo response shapes) ----------
   const RAIN_MM = 5;   // this much in 24 h waters outdoor pots
   const HEAT_C = 35;   // daily max at or above: heatwave warning
@@ -229,7 +244,7 @@
   const validLocation =(l) => l == null || (typeof l === 'object' && typeof l.name === 'string' &&
     typeof l.lat === 'number' && l.lat >= -90 && l.lat <= 90 && typeof l.lon === 'number' && l.lon >= -180 && l.lon <= 180);
 
-  const api = { ymd, today, addDays, diffDays, season, interval, lastDone, dueDate, tasks, health, streak, toCSV, validState, fromIdentification,
+  const api = { ymd, today, addDays, diffDays, season, interval, lastDone, dueDate, tasks, health, streak, toCSV, validState, fromIdentification, fromHealthCheck,
     rainLast24, weatherSummary, weatherLabel, dayTip, echoable, prose, CARE, RAIN_MM };
   if (typeof module !== 'undefined') module.exports = api; else window.Logic = api;
 })();

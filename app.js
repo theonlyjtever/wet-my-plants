@@ -58,6 +58,7 @@
     sick: { label: 'Moved to sick bay', icon: 'cross' },
     checkin: { label: 'Sick bay check-in', icon: 'pulse' },
     recovered: { label: 'Recovered', icon: 'check' },
+    health: { label: 'Health check', icon: 'pulse' },
   };
 
   // ---------- plant ID with Claude ----------
@@ -86,6 +87,10 @@
     const ask = name
       ? `The owner says this plant is “${name.slice(0, 60)}”. Treat that as correct: fix the spelling, give its usual common name and botanical name, and give growing-season care intervals for it; the app adjusts feeding for winter itself. Set is_plant to false only if that is not the name of a plant.`
       : 'Identify this plant. Give growing-season care intervals; the app adjusts feeding for winter itself.';
+    return askJson(ID_SCHEMA, 'You identify houseplants and garden plants from photos or names for a plant-care app and suggest typical care intervals. If unsure of the species, give your best guess and lower the confidence.', base64, ask);
+  }
+  // One structured-output request to Claude: an optional photo plus text, answered as JSON matching schema.
+  async function askJson(schema, system, base64, text) {
     SDK = SDK || (await import(SDK_URL));
     const client = new SDK.default({ apiKey: getKey(), dangerouslyAllowBrowser: true });
     const res = await client.beta.messages.create({
@@ -93,18 +98,42 @@
       max_tokens: 16000,
       betas: ['server-side-fallback-2026-07-01'],
       fallbacks: 'default',
-      output_config: { effort: 'medium', format: { type: 'json_schema', schema: ID_SCHEMA } },
-      system: 'You identify houseplants and garden plants from photos or names for a plant-care app and suggest typical care intervals. If unsure of the species, give your best guess and lower the confidence.',
+      output_config: { effort: 'medium', format: { type: 'json_schema', schema } },
+      system,
       messages: [{
         role: 'user',
         content: [
           ...(base64 ? [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: base64 } }] : []),
-          { type: 'text', text: ask },
+          { type: 'text', text },
         ],
       }],
     });
     if (res.stop_reason === 'refusal') throw new Error('refused');
     return JSON.parse(res.content.filter((b) => b.type === 'text').map((b) => b.text).join(''));
+  }
+
+  const HEALTH_SCHEMA = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['is_plant', 'condition', 'problem', 'summary', 'advice', 'water_every_days', 'fertilise_every_days', 'rotate_every_days', 'change_reason'],
+    properties: {
+      is_plant: { type: 'boolean', description: 'False if the photo does not clearly show a plant.' },
+      condition: { type: 'string', enum: ['healthy', 'minor', 'needs_care'], description: 'needs_care only when the plant needs a recovery plan now, not for small cosmetic marks.' },
+      problem: { type: 'string', enum: [...GUIDES.map((g) => g.id), 'other', 'none'], description: 'The main problem, using a sick bay guide id when one fits.' },
+      summary: { type: 'string', description: 'One or two sentences on what you see in the photo.' },
+      advice: { type: 'string', description: 'The next one to three things the owner should do.' },
+      water_every_days: { type: 'integer', description: 'Days between waterings that suit the plant as it is now.' },
+      fertilise_every_days: { type: 'integer', description: 'Days between feeds in the growing season; 0 if it should not be fed.' },
+      rotate_every_days: { type: 'integer', description: 'Days between quarter turns; 0 if not needed.' },
+      change_reason: { type: 'string', description: 'One short sentence on why the intervals changed, or empty if they did not.' },
+    },
+  };
+  function checkHealth(p, base64) {
+    const guides = GUIDES.map((g) => `${g.id}: ${g.title} (${g.signs})`).join('\n');
+    return askJson(HEALTH_SCHEMA,
+      'You check the health of houseplants and garden plants from a photo for a plant-care app. Judge only what the photo and the details show; when unsure, say what to check and choose "minor" rather than "needs_care".',
+      base64,
+      `${plantContext(p)}\n\nSick bay guides:\n${guides}\n\nCheck this new photo of ${p.name}. Keep its current care intervals unless its condition calls for a change (for example, water less often if it looks overwatered).`);
   }
   function explain(e) {
     const A = SDK && SDK.default;
@@ -422,6 +451,7 @@
         view = { tab: 'sick' };
         break;
       case 'fromphoto': return addFromPhoto();
+      case 'healthcheck': return p && healthCheck(p);
       case 'forgetkey':
         try { localStorage.removeItem(API_KEY); } catch (e) { /* storage unavailable */ }
         break;
@@ -580,6 +610,85 @@
       dialog.close();
       if (problem && !confirm(problem + '\n\nAdd this plant by hand instead?')) return;
       openForm(null, preset, photo);
+    });
+  }
+
+  // Photo health check: Claude looks at a new photo, then the app applies the result straight away
+  // (new intervals, sick bay if needed, photo added to Growth). Undo puts the plant back as it was.
+  const CONDITION = { healthy: 'Looking healthy', minor: 'A few things to watch', needs_care: 'Needs care' };
+  function healthCheck(plant) {
+    if (!getKey()) {
+      alert('Health checks use Claude. Add your Anthropic API key in Settings first.');
+      view = { tab: 'more' };
+      return render();
+    }
+    pickImage(async (img) => {
+      const photo = { date: T(), data: toJpeg(img, 640, 0.74) };
+      dialog.innerHTML = `<div class="form busy"><div class="scan"><img class="preview" src="${photo.data}" alt=""><span class="beam"></span></div>
+        <h2>Checking ${esc(plant.name)}…</h2><p class="muted">This usually takes a few seconds.</p>
+        <div class="formbtns"><button type="button" class="btn ghost">Cancel</button></div></div>`;
+      let waiting = true, cancelled = false;
+      dialog.onclose = () => { if (waiting) cancelled = true; };
+      dialog.querySelector('button').onclick = () => dialog.close();
+      dialog.showModal();
+      let res = null, problem = '';
+      try {
+        res = L.fromHealthCheck(await checkHealth(plant, toJpeg(img, 1024, 0.85).split(',')[1]), GUIDES.map((g) => g.id));
+        if (!res) problem = 'That doesn’t look like a plant. Try a closer photo of the leaves.';
+      } catch (e) {
+        problem = explain(e);
+      }
+      waiting = false;
+      if (cancelled) return;
+      const p = plantById(plant.id); // look it up again: another tab may have reloaded the data
+      if (problem || !p) { dialog.close(); return alert(problem || 'This plant was deleted while it was being checked.'); }
+
+      const before = JSON.parse(JSON.stringify(p));
+      const knownLog = new Set(state.log.map((e) => e.id));
+      const changes = [];
+      p.photos = p.photos || [];
+      p.photos.push(photo);
+      for (const type of L.CARE) {
+        if (res.every[type] !== p.every[type]) changes.push(`${ACT[type].verb} every ${p.every[type] || '–'} → ${res.every[type] || 'never'}${res.every[type] ? ' days' : ''}`);
+      }
+      p.every = res.every;
+      let admitted = null;
+      if (res.condition === 'needs_care' && !p.sick) {
+        const g = guideById(res.problem);
+        p.sick = { issue: res.problem, since: T(), steps: g ? g.steps.map(() => false) : [], pause: g ? [...g.pause] : ['feed'], note: res.advice };
+        addLog(p.id, 'sick', T(), g ? g.title : 'Unwell');
+        admitted = g ? g.title : 'Unwell';
+      }
+      addLog(p.id, 'health', T(), `${CONDITION[res.condition]}: ${res.summary}`);
+      const undo = () => {
+        const i = state.plants.findIndex((x) => x.id === before.id);
+        if (i >= 0) state.plants[i] = before;
+        state.log = state.log.filter((e) => knownLog.has(e.id));
+      };
+      if (!(await save())) { undo(); dialog.close(); return render(); }
+      render();
+
+      dialog.onclose = null;
+      dialog.innerHTML = `<div class="form healthres c-${res.condition}">
+        <img class="preview" src="${photo.data}" alt="New photo of ${esc(p.name)}">
+        <h2 class="serif">${esc(CONDITION[res.condition])}</h2>
+        ${res.summary ? `<p>${esc(res.summary)}</p>` : ''}
+        ${res.advice ? `<p class="aihint">${icon('leaf', 16)} ${esc(res.advice)}</p>` : ''}
+        <ul class="changes">
+          ${admitted ? `<li>${icon('cross', 15)} Moved to sick bay: ${esc(admitted)}</li>` : ''}
+          ${changes.map((c) => `<li>${icon('clock', 15)} ${esc(c)}</li>`).join('')}
+          ${changes.length && res.why ? `<li class="muted">${esc(res.why)}</li>` : ''}
+          ${!changes.length && !admitted ? `<li>${icon('check', 15)} Care schedule unchanged</li>` : ''}
+          <li>${icon('camera', 15)} Photo added to Growth</li>
+          ${p.sick && !admitted && res.condition === 'healthy' ? `<li>${icon('check', 15)} It looks better. If it has recovered, tap Recovered in sick bay.</li>` : ''}
+        </ul>
+        <div class="formbtns"><button type="button" class="btn ghost" data-undo>Undo changes</button>
+          <button type="button" class="btn primary" data-done>${admitted ? `${icon('cross', 16)} Open recovery plan` : 'Done'}</button></div></div>`;
+      dialog.querySelector('[data-undo]').onclick = async () => { undo(); await save(); dialog.close(); render(); };
+      dialog.querySelector('[data-done]').onclick = () => {
+        dialog.close();
+        if (admitted) { view = { tab: 'sick', plantId: p.id }; window.scrollTo(0, 0); render(); }
+      };
     });
   }
 
@@ -870,6 +979,7 @@
   function profileView(p) {
     const t = T();
     const log = state.log.filter((e) => e.plantId === p.id).sort((a, b) => (a.date < b.date ? 1 : -1));
+    const lastCheck = state.log.filter((e) => e.plantId === p.id && e.type === 'health').pop();
     const winterFeed = hemi() && L.season(t, hemi()) === 'winter' && p.every.feed;
     const next = L.CARE.filter((type) => p.every[type]).map((type) => {
       const due = L.dueDate(p, state.log, type, hemi(), t);
@@ -893,6 +1003,9 @@
     ${p.group ? `<div class="groupmates"><span class="muted small">${icon('leaf', 14)} Group: <b>${esc(p.group)}</b></span>${state.plants.filter((x) => x.group === p.group && x.id !== p.id).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
       .map((x) => `<button class="chip" data-act="open" data-id="${x.id}">${esc(x.name)}${x.sick ? ` ${icon('cross', 12)}` : ''}</button>`).join('') || '<span class="muted small">No other plants in this group yet.</span>'}</div>` : ''}
     ${next ? `<div class="needs">${next}</div>` : ''}
+    <section class="room"><header><h2 class="serif">Health check</h2><span class="muted small">a few cents per check</span></header>
+      ${lastCheck ? `<p class="note"><b>${esc(lastCheck.date)}</b> · ${esc(lastCheck.note || '')}</p>` : '<p class="muted small">Take a photo and Claude checks how it looks, adjusts its care schedule, and moves it to sick bay if it needs help.</p>'}
+      <button class="btn outline" data-act="healthcheck" data-id="${p.id}">${icon('pulse', 16)} Check with a photo</button></section>
     <section class="room"><header><h2 class="serif">Log care</h2><span class="muted small">One tap</span></header>
       <div class="loggrid">${['water', 'feed', 'repot', 'prune', 'rotate', 'pest'].map((type) => `<button class="pill t-${type}" data-act="log" data-id="${p.id}" data-type="${type}">${icon(ACT[type].icon, 16)}${type === 'pest' ? 'Pest spray' : ACT[type].label}</button>`).join('')}</div></section>
     <section class="room"><header><h2 class="serif">Growth</h2><button class="link" data-act="photo" data-id="${p.id}">${icon('camera', 15)} Add photo</button></header>
@@ -995,7 +1108,7 @@
       ${trail.length ? `<div class="trail" aria-label="Recent check-ins">${trail.map((e) => `<span class="tdot m-${esc(e.note)}" title="${esc(e.date)}: ${esc(e.note)}"></span>`).join('')}<small class="muted">last ${trail.length} check-in${s(trail.length)}</small></div>` : ''}
     </section>
     ${chatPanel(p.id, p)}
-    ${g ? guideSections(g, p) : '<p class="muted">This problem’s guide is no longer available.</p>'}
+    ${g ? guideSections(g, p) : p.sick.note ? `<section class="gsec"><h3>What Claude saw</h3><p>${esc(p.sick.note)}</p></section>` : '<p class="muted">This problem’s guide is no longer available.</p>'}
     <div class="pair end"><button class="btn ghost" data-act="open" data-id="${p.id}">Plant page</button><button class="btn primary" data-act="discharge" data-id="${p.id}">${icon('check', 16)} Recovered</button></div>`;
   }
 

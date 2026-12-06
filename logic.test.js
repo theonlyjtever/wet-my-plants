@@ -6,6 +6,18 @@ const L = require('./logic.js');
 const plant = { id: 'p1', name: 'Monty', room: 'Lounge', added: '2026-11-01', every: { water: 7, feed: 14, rotate: 0 } };
 const state = (log, hemi = 'S') => ({ settings: { hemisphere: hemi }, plants: [plant], log });
 
+test('health check results are clamped and mapped to sick bay guides', () => {
+  const ids = ['overwatered', 'spider-mites'];
+  const r = { is_plant: true, condition: 'needs_care', problem: 'overwatered', summary: ' Yellow, soggy ', advice: 'Let it dry.', change_reason: 'Wet soil', water_every_days: 0, fertilise_every_days: 9999, rotate_every_days: -2 };
+  assert.deepStrictEqual(L.fromHealthCheck(r, ids), { condition: 'needs_care', problem: 'overwatered', every: { water: 1, feed: 365, rotate: 0 }, summary: 'Yellow, soggy', advice: 'Let it dry.', why: 'Wet soil' });
+  assert.strictEqual(L.fromHealthCheck({ ...r, problem: 'made-up' }, ids).problem, 'other');
+  assert.strictEqual(L.fromHealthCheck({ ...r, problem: 'none' }, ids).problem, 'other'); // needs care always gets a sick bay reason
+  assert.strictEqual(L.fromHealthCheck({ ...r, condition: 'healthy' }, ids).problem, null);
+  assert.strictEqual(L.fromHealthCheck({ ...r, condition: 'minor', problem: 'none' }, ids).problem, null);
+  assert.strictEqual(L.fromHealthCheck({ ...r, condition: '<b>' }, ids).condition, 'minor');
+  assert.strictEqual(L.fromHealthCheck({ ...r, is_plant: false }, ids), null);
+});
+
 test('dates cross months and years', () => {
   assert.strictEqual(L.addDays('2026-12-30', 3), '2027-01-02');
   assert.strictEqual(L.diffDays('2026-02-27', '2026-03-01'), 2);
