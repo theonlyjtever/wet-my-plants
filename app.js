@@ -3,7 +3,7 @@
 (function () {
   const L = window.Logic;
   const KEY = 'verdant.v1';
-  const VERSION = '1.3.0'; // shown in Settings, so you can tell which version a phone is running; bump with each release
+  const VERSION = '1.4.0'; // shown in Settings, so you can tell which version a phone is running; bump with each release
   const app = document.getElementById('app');
   const tabs = document.getElementById('tabs');
   const dialog = document.getElementById('plantDialog');
@@ -417,6 +417,7 @@
       case 'tab': view = { tab: d.tab }; break;
       case 'open': view = { tab: 'plants', plantId: d.id }; break;
       case 'back': view = { tab: 'plants' }; break;
+      case 'filter': plantFilter = d.f === 'recent' ? 'recent' : 'all'; return render();
       case 'log': addLog(d.id, d.type); break;
       case 'rain': addLog(d.id, 'rain'); break;
       case 'rainall': outdoorDry().forEach((x) => addLog(x.id, 'rain')); break;
@@ -1030,6 +1031,8 @@
     return html;
   }
 
+  let plantFilter = 'all'; // kept while the app is open, so going back from a plant keeps the filter
+  const RECENT_DAYS = 30;
   function plantsView() {
     if (view.plantId && plantById(view.plantId)) return profileView(plantById(view.plantId));
     const t = T();
@@ -1037,28 +1040,40 @@
       <div class="pair"><button class="btn outline sm" data-act="fromphoto">${icon('camera', 16)} Photo</button><button class="btn primary sm" data-act="add">${icon('plus', 16)} Add</button></div></header>`;
     if (!state.plants.length) return html + `<section class="empty"><p>No plants yet. Add one by hand or from a photo.</p></section>`;
     html += `<button class="alert hint" data-act="checkall">${icon('pulse', 22)}<div><b>Health check all plants</b><span>Claude checks each plant’s latest photo and updates its care and health score.</span></div>${icon('arrow', 18)}</button>`;
+    html += `<div class="filters" role="group" aria-label="Show">${[['all', 'All by room'], ['recent', `Recently added`]]
+      .map(([f, label]) => `<button class="chip" data-act="filter" data-f="${f}" aria-pressed="${plantFilter === f}">${label}</button>`).join('')}</div>`;
+    if (plantFilter === 'recent') {
+      // Newest first; plants added the same day keep the order they were added in (newest first too).
+      const recent = state.plants.map((p, i) => [p, i]).filter(([p]) => L.diffDays(p.added, t) <= RECENT_DAYS)
+        .sort(([a, i], [b, j]) => (a.added === b.added ? j - i : a.added < b.added ? 1 : -1)).map(([p]) => p);
+      const ago = (d) => { const n = L.diffDays(d, t); return n <= 0 ? 'Added today' : n === 1 ? 'Added yesterday' : `Added ${n} days ago`; };
+      return html + (recent.length
+        ? `<section class="room"><header><h2 class="serif">Last ${RECENT_DAYS} days</h2><span class="muted small">${recent.length}</span></header>
+            <div class="grid">${recent.map((p) => card(p, ago(p.added))).join('')}</div></section>`
+        : `<section class="empty"><p>No plants added in the last ${RECENT_DAYS} days.</p></section>`);
+    }
     const rooms = {};
     state.plants.forEach((p) => (rooms[p.room || 'Unsorted'] = rooms[p.room || 'Unsorted'] || []).push(p));
-    const card = (p) => {
+    function card(p, note) {
       const h = L.health(p, state.log, hemi(), t);
       const due = L.dueDate(p, state.log, 'water', hemi(), t);
       return `<button class="pcard" data-act="open" data-id="${p.id}">${photo(p, 'pimg')}
         <span class="badge ${hClass(h)}">${h}</span>${p.sick ? `<span class="sickflag">${icon('cross', 13)} Sick bay</span>` : ''}
-        <span class="pinfo"><b>${esc(p.name)}</b><small>${esc(p.common || p.species || '')}</small>
+        <span class="pinfo"><b>${esc(p.name)}</b><small>${esc(note || p.common || p.species || '')}</small>
           ${p.sick && p.sick.pause.includes('water') ? `<span class="due">${icon('drop', 12)} paused</span>` : `<span class="due ${due && due < t ? 'late' : ''}">${icon('drop', 12)} ${dueText(due)}</span>`}</span></button>`;
-    };
+    }
     const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true });
     for (const room of Object.keys(rooms).sort()) {
       const list = rooms[room].sort(byName);
       html += `<section class="room"><header><h2 class="serif">${esc(room)}</h2><span class="muted small">${list.length}</span></header>`;
       const solo = list.filter((p) => !p.group);
-      if (solo.length) html += `<div class="grid">${solo.map(card).join('')}</div>`;
+      if (solo.length) html += `<div class="grid">${solo.map((p) => card(p)).join('')}</div>`;
       for (const g of [...new Set(list.map((p) => p.group).filter(Boolean))].sort()) {
         const members = list.filter((p) => p.group === g);
         const thirsty = groupThirsty(g, room).length;
         html += `<div class="pgroup"><header><b>${icon('leaf', 15)} ${esc(g)}</b><span class="muted small">${members.length} plant${s(members.length)}</span>
           ${thirsty ? `<button class="chip t-water" data-act="groupwater" data-group="${esc(g)}" data-room="${esc(room)}">${icon('drop', 14)} Water ${thirsty === members.length ? 'all ' : ''}${thirsty}</button>` : ''}</header>
-          <div class="grid">${members.map(card).join('')}</div></div>`;
+          <div class="grid">${members.map((p) => card(p)).join('')}</div></div>`;
       }
       html += `</section>`;
     }
